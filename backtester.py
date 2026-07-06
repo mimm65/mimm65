@@ -9,9 +9,10 @@ Simple rolling-window backtester for Tavola del Cappuccino archive (cinquine)
 - Verifies prediction against the actual next cinquina history[t]
 - Computes metrics: hit rates for >=2, >=3 numbers; average common numbers
 - Compares against baseline random strategy (simulated)
+- Optionally writes a detailed CSV with per-round predictions and results
 
 Usage:
-    python backtester.py --file archivio_bari.txt --window 20 --baseline-sims 100
+    python backtester.py --file archivio_bari.txt --window 20 --baseline-sims 100 --csv details.csv
 
 Outputs a textual report and writes report_<timestamp>.txt
 """
@@ -20,8 +21,9 @@ import os
 import sys
 import argparse
 import logging
+import csv
 from collections import Counter
-from typing import List, Tuple
+from typing import List, Tuple, Optional
 from datetime import datetime
 import random
 
@@ -29,6 +31,7 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(mess
 logger = logging.getLogger("backtester")
 
 # -------------------------- Utilities --------------------------
+
 
 def load_archive(path: str) -> List[List[int]]:
     if not os.path.exists(path):
@@ -91,7 +94,10 @@ def generate_prediction_from_history(history: List[List[int]], k: int = 5) -> Li
         # small bonus if linked by vertibile/diametrale/complementare heuristics
         # approximate: consider reversed digits as vertibile
         s = f"{i:02d}"
-        rev = int(s[::-1]) if s[::-1].isdigit() else None
+        try:
+            rev = int(s[::-1])
+        except ValueError:
+            rev = None
         if rev and rev != i and rev <= 90:
             if rev in ultima:
                 score += 3.0
@@ -111,12 +117,19 @@ def compare_prediction(pred: List[int], actual: List[int]) -> int:
     return len(set(pred) & set(actual))
 
 
-def run_backtest(history: List[List[int]], window: int = 20, baseline_sims: int = 200) -> dict:
+def run_backtest(history: List[List[int]], window: int = 20, baseline_sims: int = 200,
+                 csv_out: Optional[str] = None) -> dict:
+    """Run rolling-window backtest and optionally write per-round CSV.
+
+    Returns a report dict with aggregated metrics and detailed lists.
+    """
     if len(history) < window + 1:
         raise ValueError("Not enough data for given window")
 
     results = []
     baseline_results = []
+    preds_list = []
+    actuals_list = []
 
     for t in range(window, len(history)):
         train = history[:t]
@@ -124,6 +137,8 @@ def run_backtest(history: List[List[int]], window: int = 20, baseline_sims: int 
         pred = generate_prediction_from_history(train)
         hits = compare_prediction(pred, actual)
         results.append(hits)
+        preds_list.append(pred)
+        actuals_list.append(actual)
 
         # baseline: simulate baseline_sims random predictions and average hits
         b_hits = 0
@@ -150,11 +165,36 @@ def run_backtest(history: List[List[int]], window: int = 20, baseline_sims: int 
         'baseline_pct_>=2': baseline_pct_at_least_2,
         'detailed_hits': results,
         'baseline_hits': baseline_results,
+        'predictions': preds_list,
+        'actuals': actuals_list,
     }
+
+    # write CSV with per-round details if requested
+    if csv_out:
+        try:
+            with open(csv_out, 'w', newline='', encoding='utf-8') as csvf:
+                writer = csv.writer(csvf)
+                writer.writerow(['round_index', 'train_size', 'prediction', 'actual', 'hits', 'baseline_avg_hits'])
+                start_t = window
+                for idx in range(total_rounds):
+                    t = start_t + idx
+                    train_size = t
+                    pred = report['predictions'][idx]
+                    actual = report['actuals'][idx]
+                    hits = report['detailed_hits'][idx]
+                    baseline_avg = report['baseline_hits'][idx]
+                    pred_str = ' '.join(f"{x:02d}" for x in pred)
+                    actual_str = ' '.join(f"{x:02d}" for x in actual)
+                    writer.writerow([idx, train_size, pred_str, actual_str, hits, f"{baseline_avg:.3f}"])
+            logger.info(f"Detailed CSV written to {csv_out}")
+            report['csv'] = csv_out
+        except Exception:
+            logger.exception("Failed to write CSV output")
+
     return report
 
 
-def format_report(rep: dict, out_path: str = None) -> str:
+def format_report(rep: dict, out_path: Optional[str] = None) -> str:
     lines = []
     lines.append("BACKTEST REPORT")
     lines.append("Generated: " + datetime.now().isoformat())
@@ -166,6 +206,9 @@ def format_report(rep: dict, out_path: str = None) -> str:
     lines.append("")
     lines.append("Baseline (random) average hits: {:.3f}".format(rep['baseline_avg_hits']))
     lines.append("Baseline pct rounds avg >=2 hits (simulated): {:.2f}%".format(rep['baseline_pct_>=2']*100))
+    if 'csv' in rep:
+        lines.append("")
+        lines.append(f"Detailed CSV: {rep['csv']}")
     lines.append("")
     if out_path:
         lines.append(f"Report written to: {out_path}")
@@ -178,21 +221,26 @@ def main(argv=None):
     parser.add_argument('--window', '-w', type=int, default=20, help='Minimum window size to start backtesting')
     parser.add_argument('--baseline-sims', '-b', type=int, default=200, help='Number of baseline random sims per round')
     parser.add_argument('--out', '-o', default=None, help='Output report path (optional)')
+    parser.add_argument('--csv', '-c', default=None, help='Optional CSV path to write per-round details')
     args = parser.parse_args(argv)
 
     history = load_archive(args.file)
     logger.info(f"Loaded {len(history)} cinquine from {args.file}")
 
-    report = run_backtest(history, window=args.window, baseline_sims=args.baseline_sims)
+    report = run_backtest(history, window=args.window, baseline_sims=args.baseline_sims, csv_out=args.csv)
 
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
     out_name = args.out or f"backtest_report_{timestamp}.txt"
     content = format_report(report, out_name)
 
-    with open(out_name, 'w', encoding='utf-8') as f:
-        f.write(content)
-    print(content)
-    logger.info(f"Backtest completed. Report saved to {out_name}")
+    try:
+        with open(out_name, 'w', encoding='utf-8') as f:
+            f.write(content)
+        print(content)
+        logger.info(f"Backtest completed. Report saved to {out_name}")
+    except Exception:
+        logger.exception("Failed to write report file")
+        print(content)
 
 
 if __name__ == '__main__':
